@@ -1,0 +1,19 @@
+---
+title: "data-processing"
+format: html
+editor: visual
+---
+
+#Setup
+
+```{r}
+#| label: download packages 
+install.packages(c("rgbif","sf", "dplyr" ))
+```
+
+```{r}
+#| label: library 
+library(rgbif)
+library(sf)
+library(dplyr)
+```
