@@ -4,7 +4,7 @@ format: html
 editor: visual
 ---
 
-#Setup
+# Setup
 
 ```{r}
 #| label: download packages 
@@ -16,4 +16,10 @@ install.packages(c("rgbif","sf", "dplyr" ))
 library(rgbif)
 library(sf)
 library(dplyr)
+```
+
+# Load and look
+```{r}
+cantons <- st_read("data/cantons.gpkg")
+names(cantons)
 ```
