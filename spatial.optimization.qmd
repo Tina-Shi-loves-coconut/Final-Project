@@ -1,0 +1,176 @@
+---
+title: "spatial optimization"
+format: html
+editor: visual
+---
+
+# Setup
+
+```{r}
+library(rgbif)
+library(readr)
+library(dplyr)
+library(tidyr)
+library(sf)
+
+dir.create("data", showWarnings = FALSE)
+canton_file <- "data/cantons.gpkg"
+farmland_file <- "data/fruchtfolgeflaechen_2056.gpkg"
+bee_file <- "bombus.csv"
+canton_field <- "NAME"
+```
+
+# Defining the study-area
+```{r}
+cantons <- st_read(canton_file, quiet = TRUE)
+if (!canton_field %in% names(cantons)) {
+  stop("Choose canton_field from: ", paste(names(cantons), collapse = ", "))
+}
+
+study_area <- cantons |>
+  transmute(canton = as.character(.data[[canton_field]])) |>
+  filter(canton %in% c("Bern", "Zürich")) |>
+  st_transform(2056) |>
+  st_make_valid() |>
+  group_by(canton) |>
+  summarise(.groups = "drop")
+
+stopifnot(setequal(study_area$canton, c("Bern", "Zürich")))
+plot(study_area["canton"])
+```
+# Reading or downloading GBIF observations
+```{r}
+#| label: gbif-records
+if (file.exists(bee_file)) {
+ bees_raw <- readr::read_delim(
+  bee_file,
+  delim = NULL,
+  col_select = c(gbifID, species, decimalLongitude, decimalLatitude),
+  col_types = readr::cols(
+    gbifID = readr::col_character(),
+    species = readr::col_character(),
+    decimalLongitude = readr::col_double(),
+    decimalLatitude = readr::col_double()
+  )
+)
+} else {
+  bombus <- name_backbone(name = "Bombus", rank = "genus")
+  stopifnot(length(bombus$usageKey) == 1, is.finite(bombus$usageKey))
+
+  request <- occ_download(
+    pred("taxonKey", bombus$usageKey),
+    pred("country", "CH"),
+    pred("occurrenceStatus", "PRESENT"),
+    pred("hasCoordinate", TRUE),
+    pred("hasGeospatialIssue", FALSE),
+    format = "SIMPLE_CSV"
+  )
+  occ_download_wait(request)
+  archive <- occ_download_get(request, path = tempdir())
+  bees_raw <- occ_download_import(archive) |>
+    select(gbifID, species, decimalLongitude, decimalLatitude)
+
+  stopifnot(nrow(bees_raw) > 0)
+  temporary_csv <- tempfile(tmpdir = dirname(bee_file))
+  write_csv(bees_raw, temporary_csv)
+  stopifnot(file.rename(temporary_csv, bee_file))
+  print(occ_download_meta(request)$doi)
+}
+```
+# Clean records and clip to the two cantons
+
+```{r}
+#| label: clean-bees
+bees_clean <- bees_raw |>
+  mutate(species = trimws(species)) |>
+  filter(
+    !is.na(gbifID), !is.na(species), species != "",
+    between(decimalLongitude, -180, 180),
+    between(decimalLatitude, -90, 90)
+  ) |>
+  distinct(gbifID, .keep_all = TRUE)
+
+bees <- bees_clean |>
+  st_as_sf(coords = c("decimalLongitude", "decimalLatitude"), crs = 4326) |>
+  st_transform(2056) |>
+  st_filter(study_area)
+
+tibble(downloaded = nrow(bees_raw), cleaned = nrow(bees_clean),
+       in_study_area = nrow(bees))
+```
+
+## 4. Build the common grid and measure farmland
+
+The exercise used a richness raster as its grid. Here we create 1 km squares and split them along canton boundaries. Intersecting each unit with the supplied farmland polygons measures the eligible area. One full square contains 100 hectares.
+
+```{r}
+#| label: farmland-grid
+squares <- st_make_grid(study_area, cellsize = 1000)
+grid <- st_sf(grid_id = seq_along(squares), geometry = squares)
+
+units <- st_intersection(grid, study_area) |>
+  filter(as.numeric(st_area(geometry)) > 0) |>
+  mutate(unit_id = paste(canton, grid_id, sep = "_"))
+
+farmland <- st_read(farmland_file, quiet = TRUE) |>
+  st_geometry() |>
+  st_transform(2056) |>
+  st_make_valid()
+
+# Union overlapping pieces within each unit to count each hectare once.
+area_table <- st_intersection(units["unit_id"], farmland) |>
+  group_by(unit_id) |>
+  summarise(.groups = "drop") |>
+  mutate(farmland_ha = as.numeric(st_area(geometry)) / 10000) |>
+  st_drop_geometry() |>
+  filter(farmland_ha > 0)
+
+eligible <- inner_join(units, area_table, by = "unit_id")
+stopifnot(nrow(eligible) > 0, all(eligible$farmland_ha <= 100.0001))
+plot(eligible["farmland_ha"], border = NA)
+```
+
+## 5. Assign observed species to planning units
+
+Count a species once per eligible unit, including observations anywhere within that unit. A zero means there was no observation of that species in the unit. If a point touches two eligible units exactly, the lower grid ID takes precedence, followed by canton name.
+
+```{r}
+#| label: species-by-unit
+records <- st_join(bees, eligible[c("unit_id", "grid_id", "canton")],
+                   left = FALSE) |>
+  st_drop_geometry() |>
+  arrange(grid_id, canton) |>
+  distinct(gbifID, .keep_all = TRUE)
+
+stopifnot(nrow(records) > 0)
+species_matrix <- records |>
+  distinct(unit_id, species) |>
+  mutate(observed = 1L) |>
+  complete(unit_id = eligible$unit_id, species = unique(bees$species),
+           fill = list(observed = 0L)) |>
+  pivot_wider(names_from = species, values_from = observed)
+
+planning_table <- eligible |>
+  st_drop_geometry() |>
+  select(unit_id, canton, farmland_ha) |>
+  left_join(species_matrix, by = "unit_id")
+
+stopifnot(nrow(planning_table) == nrow(eligible),
+          !anyDuplicated(planning_table$unit_id),
+          !anyNA(planning_table))
+
+planning_table |>
+  group_by(canton) |>
+  summarise(planning_units = n(), farmland_ha = sum(farmland_ha))
+```
+
+## Save the inputs for the conservation plans
+
+The table and polygons share the same unit_id so model results can be mapped later.
+
+```{r}
+#| label: save-planning-units
+write_csv(planning_table, "data/planning_units_bombus.csv")
+st_write(eligible, "data/planning_units.gpkg", layer = "planning_units",
+         delete_layer = TRUE, quiet = TRUE)
+```
