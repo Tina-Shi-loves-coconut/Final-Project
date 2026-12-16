@@ -1,0 +1,746 @@
+---
+title: "Ecological Efficiency and Regional Equity in Bumblebee Conservation"
+author: "Qinhan Shi and Sophia"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+editor: visual
+---
+
+# Setup
+
+```{r}
+#| label: setup
+
+library(rgbif)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(ggplot2)
+library(arrow)
+library(ompr)
+library(ompr.roi)
+library(ROI)
+library(ROI.plugin.glpk)
+```
+
+# Research Background
+
+## Research Question
+
+Under a fixed conservation area budget, how does allocating land to the cantons of Zürich and Bern in proportion to their farmland area affect the number of wild bee species represented, compared with selecting sites across both cantons without canton-level quotas?
+
+# Spatial Data Processing
+
+## Data Sources
+
+```{r}
+#| label: data-sources
+
+gbif_file <- "data/raw/bombus_BE_ZH_2020_2025.csv"
+
+canton_file <- "data/raw/cantons.gpkg"
+
+farmland_file <- paste0(
+  "data/raw/lwb_perimeter_ln_sf_lv95/",
+  "geopackage/lwb_perimeter_ln_sf_v2_0_2056.gpkg"
+)
+
+study_years <- "2020,2025"
+```
+
+## Agricultural Land Data
+
+```{r}
+#| label: agricultural-land
+
+farmland <- st_read(
+  farmland_file,
+  layer = "perimeter_ln_sf",
+  quiet = TRUE
+) |>
+  filter(
+    kanton %in% c("BE", "ZH"),
+    typ == "Landwirtschaftliche Nutzfläche",
+    bezugsjahr == 2025
+  )
+
+farmland_share <- farmland |>
+  st_drop_geometry() |>
+  group_by(kanton) |>
+  summarise(
+    area_ha = sum(flaeche_m2, na.rm = TRUE) / 10000
+  ) |>
+  mutate(
+    share = area_ha / sum(area_ha)
+  )
+
+farmland_share
+```
+
+## GBIF Data Collection
+
+```{r}
+#| label: gbif-collection
+
+bbox <- farmland |>
+  st_transform(4326) |>
+  st_bbox() |>
+  st_as_sfc() |>
+  st_as_text()
+
+taxon <- name_backbone(
+  name = "Bombus",
+  rank = "genus"
+)
+
+dir.create("data/raw/gbif", recursive = TRUE,
+           showWarnings = FALSE)
+
+bees <- bind_rows(lapply(2020:2025, function(y) {
+
+  file <- paste0("data/raw/gbif/bombus_", y, ".csv")
+
+  if (file.exists(file)) {
+    return(read_csv(file, show_col_types = FALSE))
+  }
+
+  message("Downloading: ", y)
+
+  dat <- occ_search(
+    taxonKey = taxon$usageKey,
+    country = "CH",
+    geometry = bbox,
+    year = y,
+    hasCoordinate = TRUE,
+    occurrenceStatus = "PRESENT",
+    limit = 100000,
+    fields = c(
+      "gbifID", "species", "year",
+      "decimalLongitude", "decimalLatitude"
+    )
+  )$data
+
+  write_csv(dat, file)
+  dat
+}))
+
+write_csv(bees, gbif_file)
+
+nrow(bees)
+```
+
+## GBIF Data Cleaning
+
+```{r}
+#| label: gbif-cleaning
+
+bees <- read_csv(gbif_file, show_col_types = FALSE)
+
+bees_clean <- bees |>
+  filter(
+    !is.na(species),
+    species != "",
+    !is.na(decimalLongitude),
+    !is.na(decimalLatitude),
+    between(year, 2020, 2025)
+  ) |>
+  distinct(gbifID, .keep_all = TRUE)
+
+bees_sf <- bees_clean |>
+  st_as_sf(
+    coords = c("decimalLongitude", "decimalLatitude"),
+    crs = 4326,
+    remove = FALSE
+  ) |>
+  st_transform(2056)
+
+nrow(bees_clean)
+n_distinct(bees_clean$species)
+```
+
+## Canton Boundaries
+
+```{r}
+#| label: canton-boundaries
+
+cantons <- geodata::gadm(
+  country = "CHE",
+  level = 1,
+  path = "data/raw"
+) |>
+  st_as_sf() |>
+  st_transform(2056) |>
+  filter(NAME_1 %in% c("Bern", "Zürich")) |>
+  mutate(kanton = if_else(NAME_1 == "Bern", "BE", "ZH")) |>
+  select(kanton)
+```
+
+## Spatial Harmonization
+
+```{r}
+#| label: spatial-harmonization
+
+farmland <- st_transform(farmland, 2056)
+
+bees_sf <- st_transform(bees_sf, 2056)
+
+bees_sf <- st_join(
+  bees_sf,
+  cantons,
+  join = st_within,
+  left = FALSE
+)
+
+nrow(bees_sf)
+
+n_distinct(bees_sf$species)
+
+table(bees_sf$kanton)
+```
+
+## Planning Unit Construction
+
+```{r}
+#| label: planning-units
+
+grid <- st_make_grid(cantons, cellsize = 5000) |>
+  st_as_sf()
+
+grid <- st_intersection(grid, cantons) |>
+  mutate(grid_id = row_number())
+
+nrow(grid)
+
+table(grid$kanton)
+```
+
+## Farmland Area Calculation
+
+```{r}
+#| label: farmland-area
+
+farmland_grid <- st_intersection(
+  farmland |> select(kanton),
+  grid |> select(grid_id, kanton)
+) |>
+  filter(kanton == kanton.1)
+
+grid_area <- farmland_grid |>
+  mutate(
+    area_ha = as.numeric(st_area(farmland_grid)) / 10000
+  ) |>
+  st_drop_geometry() |>
+  group_by(grid_id) |>
+  summarise(farmland_ha = sum(area_ha))
+
+grid <- grid |>
+  select(-any_of("farmland_ha")) |>
+  left_join(grid_area, by = "grid_id") |>
+  mutate(farmland_ha = tidyr::replace_na(farmland_ha, 0)) |>
+  filter(farmland_ha > 0)
+
+nrow(grid)
+
+table(grid$kanton)
+
+grid |>
+  st_drop_geometry() |>
+  group_by(kanton) |>
+  summarise(
+    n_grid = n(),
+    total_ha = sum(farmland_ha)
+  ) |>
+  mutate(share = total_ha / sum(total_ha))
+
+```
+
+## Species Presence Matrix
+
+```{r}
+
+#| label: species-presence
+
+bees_grid <- st_join(
+  bees_sf,
+  grid |> select(grid_id),
+  join = st_within,
+  left = FALSE
+)
+
+species_presence <- bees_grid |>
+  st_drop_geometry() |>
+  distinct(grid_id, species) |>
+  mutate(presence = 1L)
+
+species_matrix <- table(
+  factor(species_presence$grid_id,
+         levels = grid$grid_id),
+  factor(species_presence$species,
+         levels = sort(unique(bees_sf$species)))
+)
+
+species_matrix <- as.matrix(species_matrix)
+
+dim(species_matrix)
+
+species_matrix[1:6, 1:6]
+
+grid$species_richness <- rowSums(species_matrix)
+
+summary(grid$species_richness)
+
+sum(colSums(species_matrix) > 0)
+
+sum(grid$species_richness > 0)
+
+species_matrix <- species_matrix[
+  , colSums(species_matrix) > 0,
+  drop = FALSE
+]
+
+dim(species_matrix)
+```
+
+## Spatial Visualization
+
+```{r}
+
+#| label: spatial-visualization
+
+p_richness <- ggplot(grid) +
+  geom_sf(
+    aes(fill = species_richness),
+    color = "white",
+    linewidth = 0.15
+  ) +
+  scale_fill_gradient(
+    low = "#EDF2ED",
+    high = "#527D69"
+  ) +
+  theme_minimal() +
+  labs(
+    title = "Observed Bumblebee Species Richness",
+    subtitle = "Bern and Zürich, 2020–2025 | 5 × 5 km",
+    fill = "Species richness"
+  )
+
+p_richness
+
+
+p_farmland <- ggplot(grid) +
+  geom_sf(
+    aes(fill = farmland_ha),
+    color = "white",
+    linewidth = 0.15
+  ) +
+  scale_fill_gradient(
+    low = "#F3EDF5",
+    high = "#82739D"
+  ) +
+  theme_minimal() +
+  labs(
+    title = "Spatial Distribution of Agricultural Land",
+    subtitle = "Bern and Zürich | 5 × 5 km",
+    fill = "Farmland (ha)"
+  )
+
+p_farmland
+
+```
+
+## Save Processed Data
+
+```{r}
+
+#| label: save-processed-data
+
+dir.create("data/processed",
+           recursive = TRUE,
+           showWarnings = FALSE)
+
+dir.create("results/figures",
+           recursive = TRUE,
+           showWarnings = FALSE)
+
+# Save spatial data
+saveRDS(grid, "data/processed/grid.rds")
+
+saveRDS(bees_sf, "data/processed/bees_sf.rds")
+
+saveRDS(cantons, "data/processed/cantons.rds")
+
+# Save species presence matrix
+saveRDS(species_matrix,
+        "data/processed/species_matrix.rds")
+
+# Save farmland allocation shares
+saveRDS(farmland_share,
+        "data/processed/farmland_share.rds")
+
+# Save figures
+ggsave("results/figures/species_richness.png",
+       p_richness, width = 8, height = 6, dpi = 300)
+
+ggsave("results/figures/farmland_area.png",
+       p_farmland, width = 8, height = 6, dpi = 300)
+
+```
+
+# Policy Operationalization
+
+## Ecological Efficiency
+
+## Regional Equity
+
+```{r}
+
+#| label: regional-equity
+
+farmland_share <- grid |>
+  st_drop_geometry() |>
+  group_by(kanton) |>
+  summarise(
+    area_ha = sum(farmland_ha)
+  ) |>
+  mutate(
+    share = area_ha / sum(area_ha)
+  )
+
+farmland_share
+```
+
+## Mathematical Formulation
+
+## Scenario Design
+
+```{r}
+
+#| label: scenario-design
+
+# Total agricultural land
+total_farmland <- sum(grid$farmland_ha)
+
+# Conservation budget assumption
+budget_rate <- 0.10
+
+# Total conservation area budget
+budget <- total_farmland * budget_rate
+
+# Canton-level allocation
+regional_budget <- farmland_share |>
+  mutate(
+    budget_ha = budget * share
+  )
+
+budget
+
+regional_budget
+```
+
+# Spatial Optimization
+
+## Optimization Framework
+
+```{r}
+
+#| label: optimization-setup
+
+# Align species matrix with planning units
+A <- species_matrix[
+  match(grid$grid_id, rownames(species_matrix)),
+  , drop = FALSE
+]
+
+stopifnot(!anyNA(A))
+
+# Remove species absent from all planning units
+A <- A[, colSums(A) > 0, drop = FALSE]
+
+# Number of planning units and species
+n_sites <- nrow(A)
+n_species <- ncol(A)
+
+# Agricultural land cost
+cost <- grid$farmland_ha
+
+# Canton membership
+region <- grid$kanton
+
+# Regional budgets
+budget_BE <- regional_budget$budget_ha[
+  regional_budget$kanton == "BE"
+]
+
+budget_ZH <- regional_budget$budget_ha[
+  regional_budget$kanton == "ZH"
+]
+
+n_sites
+n_species
+sum(cost)
+budget_BE
+budget_ZH
+```
+
+## Unconstrained Allocation
+
+```{r}
+
+#| label: unconstrained-allocation
+
+model_A <- MIPModel() |>
+  add_variable(x[i], i = 1:n_sites,
+               type = "binary") |>
+  add_variable(y[j], j = 1:n_species,
+               type = "binary") |>
+  set_objective(
+    sum_expr(y[j], j = 1:n_species),
+    sense = "max"
+  ) |>
+  add_constraint(
+    sum_expr(cost[i] * x[i], i = 1:n_sites) <= budget
+  ) |>
+  add_constraint(
+    y[j] <= sum_expr(A[i, j] * x[i], i = 1:n_sites),
+    j = 1:n_species
+  )
+
+result_A <- solve_model(
+  model_A,
+  with_ROI(solver = "glpk")
+)
+
+solver_status(result_A)
+objective_value(result_A)
+
+
+selected_A <- get_solution(result_A, x[i]) |>
+  filter(value > 0.5)
+
+grid_A <- grid[selected_A$i, ]
+
+covered_A <- sum(
+  colSums(A[selected_A$i, , drop = FALSE]) > 0
+)
+
+summary_A <- tibble(
+  scenario = "Unconstrained",
+  selected_sites = nrow(grid_A),
+  species_covered = covered_A,
+  coverage_rate = covered_A / n_species,
+  area_used_ha = sum(grid_A$farmland_ha),
+  budget_utilization = sum(grid_A$farmland_ha) / budget
+)
+
+summary_A
+```
+
+## Proportional Canton Allocation
+
+```{r}
+#| label: proportional-allocation
+
+model_B <- model_A |>
+  add_constraint(
+    sum_expr(
+      cost[i] * x[i],
+      i = which(region == "BE")
+    ) <= budget_BE
+  ) |>
+  add_constraint(
+    sum_expr(
+      cost[i] * x[i],
+      i = which(region == "ZH")
+    ) <= budget_ZH
+  )
+
+result_B <- solve_model(
+  model_B,
+  with_ROI(solver = "glpk")
+)
+
+solver_status(result_B)
+objective_value(result_B)
+
+selected_B <- get_solution(result_B, x[i]) |>
+  filter(value > 0.5)
+
+grid_B <- grid[selected_B$i, ]
+
+covered_B <- sum(
+  colSums(A[selected_B$i, , drop = FALSE]) > 0
+)
+
+summary_B <- tibble(
+  scenario = "Proportional",
+  selected_sites = nrow(grid_B),
+  species_covered = covered_B,
+  coverage_rate = covered_B / n_species,
+  area_used_ha = sum(grid_B$farmland_ha),
+  budget_utilization = sum(grid_B$farmland_ha) / budget
+)
+
+summary_B
+
+allocation_B <- grid_B |>
+  st_drop_geometry() |>
+  group_by(kanton) |>
+  summarise(
+    selected_sites = n(),
+    protected_ha = sum(farmland_ha)
+  ) |>
+  mutate(
+    share = protected_ha / sum(protected_ha)
+  )
+
+allocation_B
+
+comparison <- bind_rows(
+  summary_A,
+  summary_B
+)
+
+comparison
+```
+
+## Budget Sensitivity Analysis
+
+### Multiple Budget Scenarios
+
+```{r}
+#| label: budget-optimization-function
+
+run_optimization <- function(rate, proportional = FALSE) {
+  
+  B <- sum(cost) * rate
+  
+  model <- MIPModel() |>
+    add_variable(x[i], i = 1:n_sites,
+                 type = "binary") |>
+    add_variable(y[j], j = 1:n_species,
+                 type = "binary") |>
+    set_objective(
+      sum_expr(y[j], j = 1:n_species),
+      sense = "max"
+    ) |>
+    add_constraint(
+      sum_expr(cost[i] * x[i],
+               i = 1:n_sites) <= B
+    ) |>
+    add_constraint(
+      y[j] <= sum_expr(A[i, j] * x[i],
+                       i = 1:n_sites),
+      j = 1:n_species
+    )
+  
+  if (proportional) {
+    
+    model <- model |>
+      add_constraint(
+        sum_expr(cost[i] * x[i],
+                 i = which(region == "BE")) <=
+          B * sum(cost[region == "BE"]) / sum(cost)
+      ) |>
+      add_constraint(
+        sum_expr(cost[i] * x[i],
+                 i = which(region == "ZH")) <=
+          B * sum(cost[region == "ZH"]) / sum(cost)
+      )
+  }
+  
+  result <- solve_model(
+    model,
+    with_ROI(solver = "glpk")
+  )
+  
+  if (solver_status(result) != "success") {
+    stop("Optimization failed at budget rate: ", rate)
+  }
+  
+  selected <- get_solution(result, x[i]) |>
+    filter(value > 0.5)
+  
+  covered <- sum(
+    colSums(A[selected$i, , drop = FALSE]) > 0
+  )
+  
+  tibble(
+    budget_rate = rate,
+    scenario = ifelse(
+      proportional,
+      "Proportional",
+      "Unconstrained"
+    ),
+    budget_ha = B,
+    selected_sites = nrow(selected),
+    species_covered = covered,
+    coverage_rate = covered / n_species,
+    area_used_ha = sum(cost[selected$i])
+  )
+}
+
+#| label: budget-sensitivity
+
+budget_rates <- c(
+  0.005, 0.01, 0.02, 0.03,
+  0.05, 0.07, 0.10, 0.15
+)
+
+sensitivity_results <- bind_rows(
+  lapply(budget_rates, function(r) {
+    run_optimization(r, FALSE)
+  }),
+  lapply(budget_rates, function(r) {
+    run_optimization(r, TRUE)
+  })
+)
+
+print(sensitivity_results, n = Inf, width = Inf)
+
+#| label: budget-sensitivity-plot
+
+p_sensitivity <- ggplot(
+  sensitivity_results,
+  aes(
+    x = budget_rate * 100,
+    y = species_covered,
+    color = scenario,
+    linetype = scenario
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  geom_hline(
+    yintercept = n_species,
+    linetype = "dotted",
+    color = "grey50"
+  ) +
+  scale_color_manual(
+    values = c(
+      "Unconstrained" = "#789687",
+      "Proportional" = "#A69ABB"
+    )
+  ) +
+  theme_minimal() +
+  labs(
+    title = "Conservation Budget and Species Coverage",
+    subtitle = "Unconstrained vs. Proportional Allocation",
+    x = "Conservation budget (% of farmland)",
+    y = "Number of species represented",
+    color = "Scenario",
+    linetype = "Scenario"
+  )
+
+p_sensitivity
+```
+
+### 

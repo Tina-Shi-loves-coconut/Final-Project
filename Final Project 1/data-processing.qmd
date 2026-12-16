@@ -1,0 +1,29 @@
+---
+title: "Spatial Data Processing"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+editor: visual
+---
+
+# Setup
+
+```{r}
+#| label: setup
+
+library(rgbif)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(ggplot2)
+```
+
+# 
