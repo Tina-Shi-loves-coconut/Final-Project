@@ -1,176 +1,166 @@
 ---
-title: "spatial optimization"
-format: html
-editor: visual
+title: "Part 5. Spatial optimization for bumblebee representation"
+format:
+  html:
+    toc: true
 ---
 
-# Setup
+## Prepare the planning units
+
 
 ```{r}
-library(rgbif)
-library(readr)
-library(dplyr)
-library(tidyr)
+library(prioritizr)
 library(sf)
+library(dplyr)
+library(ggplot2)
 
-dir.create("data", showWarnings = FALSE)
-canton_file <- "data/cantons.gpkg"
-farmland_file <- "data/fruchtfolgeflaechen_2056.gpkg"
-bee_file <- "bombus.csv"
-canton_field <- "NAME"
+planning <- read.csv("data/planning_units_bombus.csv", check.names = FALSE)
+polygons <- st_read("data/planning_units.gpkg", layer = "planning_units",
+                    quiet = TRUE)
+stopifnot(!anyDuplicated(planning$unit_id), !anyDuplicated(polygons$unit_id),
+          setequal(planning$unit_id, polygons$unit_id))
+
+units <- left_join(polygons["unit_id"], planning, by = "unit_id")
+species <- setdiff(names(planning), c("unit_id", "canton", "farmland_ha"))
+presence <- as.matrix(planning[match(units$unit_id, planning$unit_id), species])
+stopifnot(all(presence %in% c(0, 1)), all(units$farmland_ha > 0),
+          setequal(units$canton, c("Bern", "Zürich")))
+# Species with zero eligible records cannot be represented by any plan.
+features <- species[colSums(presence) > 0]
 ```
 
-# Defining the study-area
+## Compare allocations under the same budget
+
+We test budgets of 15% and 30% of the combined eligible farmland. To compare plans using similar actual areas, each plan uses between 99% and 100% of its budget. In the proportional scenario the same range applies separately to each canton's hectare allocation. This 1% allowance accommodates whole planning units. The unconstrained scenario has only the overall area limits.
+
 ```{r}
-cantons <- st_read(canton_file, quiet = TRUE)
-if (!canton_field %in% names(cantons)) {
-  stop("Choose canton_field from: ", paste(names(cantons), collapse = ", "))
+run_plan <- function(fraction, proportional) {
+  cost <- units$farmland_ha
+  budget <- fraction * sum(cost)
+
+  # Use inward-rounded hectare bounds and integer square metres in linear constraints.
+  area_m2 <- round(cost * 10000)
+  model <- problem(units, features = features, cost_column = "farmland_ha") |>
+    add_max_features_objective(budget = budget) |>
+    add_absolute_targets(rep(1, length(features))) |>
+    add_binary_decisions() |>
+    add_linear_constraints(ceiling(0.995 * budget) * 10000, ">=", area_m2)
+
+  if (proportional) {
+    for (region in c("Bern", "Zürich")) {
+      regional_cost <- ifelse(units$canton == region, cost, 0)
+      allocation <- fraction * sum(regional_cost)
+      model <- model |>
+        add_linear_constraints(ceiling(0.995 * allocation) * 10000, ">=", round(regional_cost * 10000)) |>
+        add_linear_constraints(floor(0.999 * allocation) * 10000, "<=", round(regional_cost * 10000))
+    }
+  }
+
+  model <- add_highs_solver(model, gap = 0, verbose = FALSE)
+  # Eligible farmland includes units without bee records. Keep these in the area budget.
+  solution <- solve(model, force = TRUE)
+  chosen <- solution$solution_1 > 0.5
+  used <- sum(cost[chosen])
+  stopifnot(length(chosen) == nrow(units),
+            used >= 0.99 * budget - 1e-4, used <= budget + 1e-4)
+  if (proportional) {
+    for (region in c("Bern", "Zürich")) {
+      in_region <- units$canton == region
+      target <- fraction * sum(cost[in_region])
+      actual <- sum(cost[in_region & chosen])
+      stopifnot(actual >= 0.99 * target - 1e-4, actual <= target + 1e-4)
+    }
+  }
+
+  label <- if (proportional) "Proportional" else "Unconstrained"
+  summary <- data.frame(
+    budget = paste0(100 * fraction, "%"), scenario = label,
+    species_represented = sum(colSums(presence[chosen, , drop = FALSE]) > 0),
+    budget_ha = budget, selected_ha = used,
+    bern_ha = sum(cost[chosen & units$canton == "Bern"]),
+    zurich_ha = sum(cost[chosen & units$canton == "Zürich"])
+  )
+  map <- units[chosen, "unit_id"]
+  map$budget <- summary$budget
+  map$scenario <- label
+  list(summary = summary, map = map)
 }
 
-study_area <- cantons |>
-  transmute(canton = as.character(.data[[canton_field]])) |>
-  filter(canton %in% c("Bern", "Zürich")) |>
-  st_transform(2056) |>
-  st_make_valid() |>
-  group_by(canton) |>
-  summarise(.groups = "drop")
-
-stopifnot(setequal(study_area$canton, c("Bern", "Zürich")))
-plot(study_area["canton"])
+plans <- list(run_plan(0.15, FALSE), run_plan(0.15, TRUE),
+              run_plan(0.30, FALSE), run_plan(0.30, TRUE))
 ```
-# Reading or downloading GBIF observations
+
+## Compare species coverage and canton hectares
+
+Each species counts once across the selected units. Compare rows within each budget. Multiple sets of cells may cover the same species, so each map shows one optimal solution.
+
 ```{r}
-#| label: gbif-records
-if (file.exists(bee_file)) {
- bees_raw <- readr::read_delim(
-  bee_file,
-  delim = NULL,
-  col_select = c(gbifID, species, decimalLongitude, decimalLatitude),
-  col_types = readr::cols(
-    gbifID = readr::col_character(),
-    species = readr::col_character(),
-    decimalLongitude = readr::col_double(),
-    decimalLatitude = readr::col_double()
-  )
-)
-} else {
-  bombus <- name_backbone(name = "Bombus", rank = "genus")
-  stopifnot(length(bombus$usageKey) == 1, is.finite(bombus$usageKey))
+results <- bind_rows(lapply(plans, function(plan) plan$summary))
+knitr::kable(results, digits = 1)
+```
 
-  request <- occ_download(
-    pred("taxonKey", bombus$usageKey),
-    pred("country", "CH"),
-    pred("occurrenceStatus", "PRESENT"),
-    pred("hasCoordinate", TRUE),
-    pred("hasGeospatialIssue", FALSE),
-    format = "SIMPLE_CSV"
-  )
-  occ_download_wait(request)
-  archive <- occ_download_get(request, path = tempdir())
-  bees_raw <- occ_download_import(archive) |>
-    select(gbifID, species, decimalLongitude, decimalLatitude)
+## How did the canton allocation change?
 
-  stopifnot(nrow(bees_raw) > 0)
-  temporary_csv <- tempfile(tmpdir = dirname(bee_file))
-  write_csv(bees_raw, temporary_csv)
-  stopifnot(file.rename(temporary_csv, bee_file))
-  print(occ_download_meta(request)$doi)
+Each budget is a percentage of all mapped farmland in the two cantons combined. Compare the two bars within each panel. The bars use the same hectare scale across budgets.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4.5
+allocation <- tidyr::pivot_longer(results, c(bern_ha, zurich_ha),
+                                  names_to = "region", values_to = "hectares") |>
+  mutate(canton = if_else(region == "bern_ha", "Bern", "Zürich"),
+         scenario = factor(scenario, levels = c("Proportional", "Unconstrained")),
+         panel = paste(budget, "farmland budget"))
+canton_colours <- c(Bern = "#265977", Zürich = "#A44924")
+allocation_plot <- ggplot(allocation, aes(hectares, scenario, fill = canton)) +
+  geom_col(width = 0.55) +
+  geom_text(aes(label = scales::comma(hectares, accuracy = 1)),
+            position = position_stack(vjust = 0.5), colour = "white", size = 3.4) +
+  facet_grid(panel ~ .) +
+  scale_fill_manual(values = canton_colours) +
+  scale_x_continuous(labels = scales::label_comma()) +
+  labs(title = "Farmland selected in each canton",
+       subtitle = sprintf("Distinct species represented across the four plans: %s of %d",
+                          paste(sort(unique(results$species_represented)), collapse = ", "),
+                          length(features)),
+       x = "Selected farmland (hectares)", y = NULL, fill = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom", panel.grid.major.y = element_blank(),
+        strip.text.y = element_text(angle = 0))
+allocation_plot
+```
+
+## Where did the quota change the selection?
+
+Each panel compares the two scenarios at the same budget. Colour marks whether a planning unit appears in both plans or only one. Pale grey marks eligible units selected in neither. Each canton has its own map with the two budgets side by side. The maps show whole planning units, while the bars count only mapped farmland inside them. Each scenario can have several equally good solutions.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+compare_maps <- function(unrestricted, quota) {
+  a <- units$unit_id %in% unrestricted$map$unit_id
+  b <- units$unit_id %in% quota$map$unit_id
+  units["canton"] |>
+    mutate(budget = paste(quota$summary$budget, "budget"),
+           selection = case_when(a & b ~ "Both plans",
+                                 a ~ "Unconstrained only",
+                                 b ~ "Proportional only",
+                                 TRUE ~ "Neither"))
 }
-```
-# Clean records and clip to the two cantons
-
-```{r}
-#| label: clean-bees
-bees_clean <- bees_raw |>
-  mutate(species = trimws(species)) |>
-  filter(
-    !is.na(gbifID), !is.na(species), species != "",
-    between(decimalLongitude, -180, 180),
-    between(decimalLatitude, -90, 90)
-  ) |>
-  distinct(gbifID, .keep_all = TRUE)
-
-bees <- bees_clean |>
-  st_as_sf(coords = c("decimalLongitude", "decimalLatitude"), crs = 4326) |>
-  st_transform(2056) |>
-  st_filter(study_area)
-
-tibble(downloaded = nrow(bees_raw), cleaned = nrow(bees_clean),
-       in_study_area = nrow(bees))
-```
-
-## 4. Build the common grid and measure farmland
-
-The exercise used a richness raster as its grid. Here we create 1 km squares and split them along canton boundaries. Intersecting each unit with the supplied farmland polygons measures the eligible area. One full square contains 100 hectares.
-
-```{r}
-#| label: farmland-grid
-squares <- st_make_grid(study_area, cellsize = 1000)
-grid <- st_sf(grid_id = seq_along(squares), geometry = squares)
-
-units <- st_intersection(grid, study_area) |>
-  filter(as.numeric(st_area(geometry)) > 0) |>
-  mutate(unit_id = paste(canton, grid_id, sep = "_"))
-
-farmland <- st_read(farmland_file, quiet = TRUE) |>
-  st_geometry() |>
-  st_transform(2056) |>
-  st_make_valid()
-
-# Union overlapping pieces within each unit to count each hectare once.
-area_table <- st_intersection(units["unit_id"], farmland) |>
-  group_by(unit_id) |>
-  summarise(.groups = "drop") |>
-  mutate(farmland_ha = as.numeric(st_area(geometry)) / 10000) |>
-  st_drop_geometry() |>
-  filter(farmland_ha > 0)
-
-eligible <- inner_join(units, area_table, by = "unit_id")
-stopifnot(nrow(eligible) > 0, all(eligible$farmland_ha <= 100.0001))
-plot(eligible["farmland_ha"], border = NA)
-```
-
-## 5. Assign observed species to planning units
-
-Count a species once per eligible unit, including observations anywhere within that unit. A zero means there was no observation of that species in the unit. If a point touches two eligible units exactly, the lower grid ID takes precedence, followed by canton name.
-
-```{r}
-#| label: species-by-unit
-records <- st_join(bees, eligible[c("unit_id", "grid_id", "canton")],
-                   left = FALSE) |>
-  st_drop_geometry() |>
-  arrange(grid_id, canton) |>
-  distinct(gbifID, .keep_all = TRUE)
-
-stopifnot(nrow(records) > 0)
-species_matrix <- records |>
-  distinct(unit_id, species) |>
-  mutate(observed = 1L) |>
-  complete(unit_id = eligible$unit_id, species = unique(bees$species),
-           fill = list(observed = 0L)) |>
-  pivot_wider(names_from = species, values_from = observed)
-
-planning_table <- eligible |>
-  st_drop_geometry() |>
-  select(unit_id, canton, farmland_ha) |>
-  left_join(species_matrix, by = "unit_id")
-
-stopifnot(nrow(planning_table) == nrow(eligible),
-          !anyDuplicated(planning_table$unit_id),
-          !anyNA(planning_table))
-
-planning_table |>
-  group_by(canton) |>
-  summarise(planning_units = n(), farmland_ha = sum(farmland_ha))
-```
-
-## Save the inputs for the conservation plans
-
-The table and polygons share the same unit_id so model results can be mapped later.
-
-```{r}
-#| label: save-planning-units
-write_csv(planning_table, "data/planning_units_bombus.csv")
-st_write(eligible, "data/planning_units.gpkg", layer = "planning_units",
-         delete_layer = TRUE, quiet = TRUE)
+comparison <- rbind(compare_maps(plans[[1]], plans[[2]]),
+                    compare_maps(plans[[3]], plans[[4]]))
+map_colours <- c("Both plans" = "#423B60", "Unconstrained only" = "#C66B15",
+                 "Proportional only" = "#00857C", "Neither" = "#E2E3E4")
+canton_map <- function(region) {
+  ggplot(filter(comparison, canton == region)) +
+    geom_sf(aes(fill = selection), colour = NA) +
+    facet_wrap(~budget, ncol = 2) +
+    coord_sf(datum = NA) +
+    scale_fill_manual(values = map_colours, limits = names(map_colours), drop = FALSE) +
+    labs(title = region, fill = NULL) +
+    theme_void(base_size = 12) +
+    theme(strip.text = element_text(face = "bold"), legend.position = "bottom")
+}
+canton_map("Bern")
+canton_map("Zürich")
 ```

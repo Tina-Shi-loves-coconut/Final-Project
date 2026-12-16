@@ -7,8 +7,9 @@ editor: visual
 # Setup
 
 ```{r}
-#| label: download packages 
-install.packages(c("rgbif","sf", "dplyr" ))
+#| label: install-packages
+#| eval: false
+install.packages(c("rgbif","sf", "dplyr", "tidyr" ))
 ```
 
 ```{r}
@@ -20,6 +21,7 @@ library(tidyr)
 ```
 
 # Agricultural Land-Use Data
+
 ```{r}
 farmland <- st_read("fruchtfolgeflaechen_2056.gpkg")
 
@@ -46,11 +48,35 @@ canton_area <- farmland |>
 
 canton_area
 ```
-# Bumblebee Observations 
+
+# Bumblebee Observations
 
 ```{r}
-# Loading the bumblebee data
-gbif_bees <- read.delim("bombus.csv", quote = "") 
+# Reuse the saved export. A fresh GBIF request requires GBIF account credentials.
+if (file.exists("bombus.csv")) {
+  gbif_bees <- read.delim("bombus.csv", quote = "")
+} else {
+  bombus <- name_backbone(name = "Bombus", rank = "genus")
+  stopifnot(length(bombus$usageKey) == 1, is.finite(bombus$usageKey))
+  request <- occ_download(
+    pred("taxonKey", bombus$usageKey),
+    pred("country", "CH"),
+    pred("occurrenceStatus", "PRESENT"),
+    pred("hasCoordinate", TRUE),
+    pred("hasGeospatialIssue", FALSE),
+    format = "SIMPLE_CSV"
+  )
+  occ_download_wait(request)
+  archive <- occ_download_get(request, path = tempdir())
+  gbif_bees <- occ_download_import(archive) |>
+    select(gbifID, species, decimalLatitude, decimalLongitude, year)
+  stopifnot(nrow(gbif_bees) > 0)
+  temporary_file <- tempfile(tmpdir = ".")
+  write.table(gbif_bees, temporary_file, sep = "\t", row.names = FALSE,
+              quote = FALSE)
+  stopifnot(file.rename(temporary_file, "bombus.csv"))
+  print(occ_download_meta(request)$doi)
+}
 
 # Inspecting data
 names(gbif_bees)
@@ -63,29 +89,29 @@ nrow(gbif_bees)
 ```
 
 # Cleaning Bumblebee Data
-```{r selecting relevant columns}
+
+```{r select-columns}
 gbif_clean <- gbif_bees |>
   select(gbifID, species, decimalLatitude, decimalLongitude, year)
 
 head(gbif_clean)
 ```
 
-```{r removing missing values & duplicates}
+```{r clean-records}
 gbif_clean <- gbif_clean |>
+  mutate(species = trimws(species)) |>
   filter(
-    !is.na(species),
-    species != "",
-    !is.na(decimalLatitude),
-    !is.na(decimalLongitude)
-  )
-
-gbif_clean <- gbif_clean |>
+    !is.na(gbifID), !is.na(species), species != "",
+    between(decimalLatitude, -90, 90),
+    between(decimalLongitude, -180, 180)
+  ) |>
   distinct(gbifID, .keep_all = TRUE)
 
 nrow(gbif_bees)
 nrow(gbif_clean)
 n_distinct(gbif_clean$species)
 ```
+
 ```{r}
 # Check minimum and maximum latitude
 range(gbif_clean$decimalLatitude, na.rm = TRUE)
@@ -98,6 +124,7 @@ n_distinct(gbif_clean$species)
 ```
 
 # Converting Bumblee Observations into Spatial Points
+
 ```{r}
 # Convert latitude and longitude into spatial points
 bees_sf <- st_as_sf(
@@ -115,6 +142,7 @@ head(bees_sf)
 ```
 
 # Canton Boundaries
+
 ```{r}
 # Inspect the geographical layers available in the dataset
 st_layers("swiss_boundaries.gpkg")
@@ -140,7 +168,9 @@ plot(st_geometry(cantons),
      border = "white",
      main = "Swiss Canton Boundaries")
 ```
+
 # Filtering for Zürich and Bern
+
 ```{r}
 study_cantons <- cantons |>
   filter(name %in% c("Bern", "Zürich"))
@@ -157,7 +187,9 @@ plot(st_geometry(study_cantons),
      border = "black",
      main = "Study Area: Bern and Zürich")
 ```
-# Filter bumblebee observations geographically 
+
+# Filter bumblebee observations geographically
+
 ```{r}
 bees_study <- st_join(
   bees_sf,
@@ -188,7 +220,9 @@ plot(st_geometry(bees_study),
      pch = 16,
      cex = 0.2)
 ```
+
 # Creating Planning Grid
+
 ```{r}
 grid <- st_make_grid(
   study_cantons,
@@ -209,6 +243,7 @@ grid_cantons <- grid_cantons |>
 nrow(grid_cantons)
 table(grid_cantons$name)
 ```
+
 # Visualizing planning grid
 
 ```{r}
@@ -225,7 +260,9 @@ plot(st_geometry(study_cantons),
      border = "black",
      lwd = 2)
 ```
+
 # Calculating Farmland per Grid Cell
+
 ```{r}
 # Identify where farmland overlaps with planning units
 grid_farmland <- st_intersection(
@@ -262,7 +299,9 @@ sum(planning_units$farmland_ha)
 # Summary of farmland area per cell
 summary(planning_units$farmland_ha)
 ```
+
 # Assigning Bumblebees to Planning Units
+
 ```{r}
 # Assign bumblebee observations to eligible planning units
 bees_grid <- st_join(
@@ -281,7 +320,9 @@ n_distinct(bees_grid$species)
 # Count observations per canton
 table(bees_grid$name)
 ```
-# Creating Species Presence 
+
+# Creating Species Presence
+
 ```{r}
 # Keep unique species observations per planning unit
 species_per_cell <- bees_grid |>
@@ -314,7 +355,9 @@ length(species_names)
 # Inspect the final dataset
 head(st_drop_geometry(planning_data))
 ```
+
 # Calculate species richness
+
 ```{r}
 # Calculate species richness per planning unit
 planning_data$species_richness <- rowSums(
@@ -330,8 +373,23 @@ plot(planning_data["species_richness"],
 # Save processed data for spatial optimization
 saveRDS(planning_data, "planning_data.rds")
 saveRDS(species_names, "species_names.rds")
+
+# Part 5 reads only unit metadata and species presence columns.
+dir.create("data", showWarnings = FALSE)
+units_for_model <- planning_data |>
+  mutate(unit_id = paste(name, cell_id, sep = "_")) |>
+  rename(canton = name) |>
+  select(unit_id, canton, farmland_ha, all_of(species_names))
+stopifnot(!anyDuplicated(units_for_model$unit_id))
+write.csv(st_drop_geometry(units_for_model), "data/planning_units_bombus.csv",
+          row.names = FALSE)
+st_write(units_for_model[c("unit_id", "canton", "farmland_ha")],
+         "data/planning_units.gpkg", layer = "planning_units",
+         delete_layer = TRUE, quiet = TRUE)
 ```
+
 # Final parts of Part 3
+
 ```{r}
 # Identify observations touching eligible planning units
 boundary_check <- st_intersects(bees_study, planning_units)
@@ -339,24 +397,6 @@ boundary_check <- st_intersects(bees_study, planning_units)
 # Count observations on boundaries excluded by st_within()
 sum(lengths(boundary_check) > 0 &
     !bees_study$gbifID %in% bees_grid$gbifID)
-# Check whether the GBIF file already exists
-if (file.exists("bombus.csv")) {
-
-  # Load the existing dataset
-  gbif_bees <- read.delim("bombus.csv", quote = "")
-
-} else {
-
-  # Download and save the dataset
-  download_key <- "YOUR_GBIF_DOWNLOAD_KEY"
-
-  bee_zip <- occ_download_get(download_key)
-  gbif_bees <- occ_download_import(bee_zip)
-
-  write.table(gbif_bees, "bombus.csv",
-              sep = "\t", row.names = FALSE,
-              quote = FALSE)
-}
 # Summarize planning units by canton
 canton_summary <- planning_data |>
   st_drop_geometry() |>
